@@ -1,0 +1,7 @@
+*.ovpn
+*.key
+*.crt
+*.pem
+*.req
+openvpn-ca/
+pki/
