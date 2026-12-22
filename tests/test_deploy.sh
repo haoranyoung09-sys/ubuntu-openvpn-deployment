@@ -60,6 +60,17 @@ assert_str_contains() {
   fi
 }
 
+write_os_release() {
+  local path="$1"
+  local version_id="$2"
+  local pretty="$3"
+  cat > "$path" <<EOF
+ID=ubuntu
+VERSION_ID="${version_id}"
+PRETTY_NAME="${pretty}"
+EOF
+}
+
 create_mock_bin() {
   local bin_dir="$1"
   local log_file="$2"
@@ -71,7 +82,7 @@ create_mock_bin() {
 
   cat > "$bin_dir/apt-get" <<EOF
 #!/usr/bin/env bash
-printf 'apt-get %s\n' "\$*" >> "$log_file"
+printf 'apt-get FRONTEND=%s NEEDRESTART=%s %s\n' "\${DEBIAN_FRONTEND:-}" "\${NEEDRESTART_MODE:-}" "\$*" >> "$log_file"
 EOF
 
   cat > "$bin_dir/curl" <<EOF
@@ -98,6 +109,9 @@ cat > "\$dest/easyrsa" <<'EASYRSA_EOF'
 set -euo pipefail
 printf 'easyrsa BATCH=%s CN=%s %s\n' "\${EASYRSA_BATCH:-}" "\${EASYRSA_REQ_CN:-}" "\$*" >> "$log_file"
 [[ "\${EASYRSA_BATCH:-}" == "1" ]] || { echo "EASYRSA_BATCH must be 1" >&2; exit 1; }
+if [[ "\${1:-}" == "--batch" ]]; then
+  shift
+fi
 cmd="\${1:-}"
 case "\$cmd" in
   init-pki)
@@ -139,15 +153,7 @@ if [[ "\${1:-}" == "--version" ]]; then
   exit 0
 fi
 if [[ "\${1:-}" == "--genkey" && "\${2:-}" == "secret" ]]; then
-  if [[ "$ovpn_version" == 2.4* ]]; then
-    echo "Options error: Unrecognized option: secret" >&2
-    exit 1
-  fi
   printf -- '-----BEGIN OpenVPN Static key V1-----\nMOCK-TA-KEY\n-----END OpenVPN Static key V1-----\n' > "\$3"
-  exit 0
-fi
-if [[ "\${1:-}" == "--genkey" && "\${2:-}" == "--secret" ]]; then
-  printf -- '-----BEGIN OpenVPN Static key V1-----\nMOCK-TA-KEY-24\n-----END OpenVPN Static key V1-----\n' > "\$3"
   exit 0
 fi
 exit 1
@@ -209,6 +215,7 @@ fi
 
 printf '\n=== 2. CLI help, version, and input validation ===\n'
 help_out="$(bash "$DEPLOY_SCRIPT" --help)"
+assert_str_contains "$help_out" "Ubuntu 22.04 / 24.04 / 26.04 LTS" "--help states Ubuntu 22.04/24.04/26.04 target"
 assert_str_contains "$help_out" "--add-client" "--help documents --add-client"
 assert_str_contains "$help_out" "--ip <ADDR>" "--help documents --ip"
 
@@ -245,21 +252,25 @@ else
   fail "should reject invalid --ip value"
 fi
 
-printf '\n=== 3. Full deploy (OpenVPN 2.6, UFW inactive -> systemd NAT, auto IP) ===\n'
+printf '\n=== 3. Ubuntu 22.04 LTS (OpenVPN 2.5.5, UFW inactive -> systemd NAT, auto IP) ===\n'
 WORK1="$(mktemp -d)"
-trap 'rm -rf "$WORK1" "${WORK2:-}"' EXIT
+WORK2="$(mktemp -d)"
+WORK3="$(mktemp -d)"
+trap 'rm -rf "$WORK1" "$WORK2" "$WORK3"' EXIT
 
 MOCK1="$WORK1/mock-bin"
 LOG1="$WORK1/calls.log"
 HOME1="$WORK1/home/ubuntu"
-mkdir -p "$HOME1"
-create_mock_bin "$MOCK1" "$LOG1" "2.6.9" "0" "198.51.100.42"
+mkdir -p "$HOME1" "$WORK1/etc"
+write_os_release "$WORK1/etc/os-release" "22.04" "Ubuntu 22.04.5 LTS"
+create_mock_bin "$MOCK1" "$LOG1" "2.5.5" "0" "198.51.100.42"
 
 out1="$(
   PATH="$MOCK1:$PATH" \
   SKIP_ROOT_CHECK=1 \
   SUDO_USER="ubuntu" \
   TARGET_HOME_OVERRIDE="$HOME1" \
+  OS_RELEASE_FILE="$WORK1/etc/os-release" \
   OPENVPN_SERVER_DIR="$WORK1/etc/openvpn/server" \
   OPENVPN_LOG_DIR="$WORK1/var/log/openvpn" \
   SYSCTL_CONF="$WORK1/etc/sysctl.d/99-openvpn.conf" \
@@ -270,6 +281,7 @@ out1="$(
   bash "$DEPLOY_SCRIPT"
 )"
 
+assert_str_contains "$out1" "Detected supported OS: Ubuntu 22.04.5 LTS" "detects Ubuntu 22.04 LTS"
 assert_file_exists "$HOME1/198.51.100.42.ovpn" "exports <PUBLIC_IP>.ovpn in target home"
 assert_file_exists "$WORK1/etc/openvpn/server/server.conf" "writes server.conf"
 assert_file_exists "$WORK1/etc/openvpn/server/ca.crt" "installs ca.crt"
@@ -283,11 +295,14 @@ assert_file_exists "$WORK1/etc/systemd/system/openvpn-nat.service" "writes openv
 
 assert_contains "$WORK1/etc/openvpn/server/server.conf" "port 1194" "server.conf sets port 1194"
 assert_contains "$WORK1/etc/openvpn/server/server.conf" "proto udp" "server.conf sets proto udp"
-assert_contains "$WORK1/etc/openvpn/server/server.conf" "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305" "server.conf uses data-ciphers on OpenVPN 2.6"
+assert_contains "$WORK1/etc/openvpn/server/server.conf" "topology subnet" "server.conf sets topology subnet"
+assert_contains "$WORK1/etc/openvpn/server/server.conf" "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305" "server.conf uses modern AEAD data-ciphers"
 assert_contains "$WORK1/etc/openvpn/server/server.conf" "explicit-exit-notify 1" "server.conf includes explicit-exit-notify for UDP"
 assert_contains "$WORK1/etc/sysctl.d/99-openvpn.conf" "net.ipv4.ip_forward = 1" "enables net.ipv4.ip_forward"
 
 assert_contains "$HOME1/198.51.100.42.ovpn" "remote 198.51.100.42 1194" ".ovpn uses detected public IP and port"
+assert_contains "$HOME1/198.51.100.42.ovpn" "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305" ".ovpn uses modern data-ciphers"
+assert_not_contains "$HOME1/198.51.100.42.ovpn" "cipher AES-256-GCM" ".ovpn avoids deprecated standalone cipher directive"
 assert_contains "$HOME1/198.51.100.42.ovpn" "key-direction 1" ".ovpn sets key-direction 1"
 assert_contains "$HOME1/198.51.100.42.ovpn" "MOCK-CA-CERT" ".ovpn embeds ca.crt"
 assert_contains "$HOME1/198.51.100.42.ovpn" "MOCK-CERT-client1" ".ovpn embeds clean PEM client cert"
@@ -295,11 +310,11 @@ assert_not_contains "$HOME1/198.51.100.42.ovpn" "Subject: CN=client1" ".ovpn str
 assert_contains "$HOME1/198.51.100.42.ovpn" "MOCK-KEY-client1" ".ovpn embeds client private key"
 assert_contains "$HOME1/198.51.100.42.ovpn" "MOCK-TA-KEY" ".ovpn embeds ta.key"
 
-assert_contains "$LOG1" "apt-get update -y" "runs apt-get update"
-assert_contains "$LOG1" "apt-get install -y openvpn easy-rsa" "installs openvpn and easy-rsa"
-assert_contains "$LOG1" "easyrsa BATCH=1 CN=OpenVPN-CA build-ca nopass" "automates build-ca with EASYRSA_BATCH=1"
-assert_contains "$LOG1" "easyrsa BATCH=1 CN= sign-req server server" "automates sign-req server with EASYRSA_BATCH=1"
-assert_contains "$LOG1" "easyrsa BATCH=1 CN= sign-req client client1" "automates sign-req client with EASYRSA_BATCH=1"
+assert_contains "$LOG1" "apt-get FRONTEND=noninteractive NEEDRESTART=a update -y" "runs non-interactive apt-get update with NEEDRESTART_MODE=a"
+assert_contains "$LOG1" "apt-get FRONTEND=noninteractive NEEDRESTART=a install -y openvpn easy-rsa" "installs openvpn and easy-rsa non-interactively"
+assert_contains "$LOG1" "easyrsa BATCH=1 CN=OpenVPN-CA --batch build-ca nopass" "automates build-ca with EASYRSA_BATCH=1 and --batch"
+assert_contains "$LOG1" "easyrsa BATCH=1 CN= --batch sign-req server server" "automates sign-req server with EASYRSA_BATCH=1 and --batch"
+assert_contains "$LOG1" "easyrsa BATCH=1 CN= --batch sign-req client client1" "automates sign-req client with EASYRSA_BATCH=1 and --batch"
 assert_contains "$LOG1" "systemctl enable openvpn-nat.service" "enables openvpn-nat.service on boot"
 assert_contains "$LOG1" "systemctl enable openvpn-server@server" "enables openvpn-server@server on boot"
 assert_contains "$LOG1" "systemctl restart openvpn-server@server" "restarts openvpn-server@server"
@@ -311,11 +326,12 @@ assert_str_contains "$out1" '%USERPROFILE%\Downloads\198.51.100.42.ovpn"' "CMD s
 assert_str_contains "$out1" '~/Downloads/198.51.100.42.ovpn' "macOS scp targets ~/Downloads"
 assert_str_contains "$out1" './198.51.100.42.ovpn' "Linux scp targets current directory"
 
-printf '\n=== 4. Existing CA protection and --add-client ===\n'
+printf '\n=== 4. Ubuntu 24.04 LTS + Existing CA protection and --add-client ===\n'
 if ! PATH="$MOCK1:$PATH" \
   SKIP_ROOT_CHECK=1 \
   SUDO_USER="ubuntu" \
   TARGET_HOME_OVERRIDE="$HOME1" \
+  OS_RELEASE_FILE="$WORK1/etc/os-release" \
   OPENVPN_SERVER_DIR="$WORK1/etc/openvpn/server" \
   bash "$DEPLOY_SCRIPT" >/dev/null 2>&1; then
   pass "refuses to overwrite existing CA without --force"
@@ -355,24 +371,20 @@ OPENVPN_SERVER_DIR="$WORK1/etc/openvpn/server" \
 bash "$DEPLOY_SCRIPT" --add-client laptop --force >/dev/null
 pass "--add-client --force reissues existing client cleanly"
 
-printf '\n=== 5. OpenVPN 2.4 + UFW active + custom IP/port/TCP + idempotent UFW rules ===\n'
-WORK2="$(mktemp -d)"
 MOCK2="$WORK2/mock-bin"
 LOG2="$WORK2/calls.log"
 HOME2="$WORK2/root"
-mkdir -p "$HOME2" "$WORK2/etc/ufw" "$WORK2/etc/default"
-printf '# Existing UFW rules\n*filter\nCOMMIT\n' > "$WORK2/etc/ufw/before.rules"
-printf 'DEFAULT_FORWARD_POLICY="DROP"\n' > "$WORK2/etc/default/ufw"
-create_mock_bin "$MOCK2" "$LOG2" "2.4.7" "1" "198.51.100.99"
+mkdir -p "$HOME2" "$WORK2/etc"
+write_os_release "$WORK2/etc/os-release" "24.04" "Ubuntu 24.04.3 LTS"
+create_mock_bin "$MOCK2" "$LOG2" "2.6.12" "0" "203.0.113.24"
 
-for run in 1 2; do
-  extra_flags=()
-  [[ "$run" -eq 2 ]] && extra_flags=(--force --skip-update)
+out2="$(
   PATH="$MOCK2:$PATH" \
   SKIP_ROOT_CHECK=1 \
   SUDO_USER="" \
   USER="root" \
   TARGET_HOME_OVERRIDE="$HOME2" \
+  OS_RELEASE_FILE="$WORK2/etc/os-release" \
   OPENVPN_SERVER_DIR="$WORK2/etc/openvpn/server" \
   OPENVPN_LOG_DIR="$WORK2/var/log/openvpn" \
   SYSCTL_CONF="$WORK2/etc/sysctl.d/99-openvpn.conf" \
@@ -380,20 +392,55 @@ for run in 1 2; do
   UFW_DEFAULT_FILE="$WORK2/etc/default/ufw" \
   NAT_SERVICE_FILE="$WORK2/etc/systemd/system/openvpn-nat.service" \
   NAT_HELPER_SCRIPT="$WORK2/usr/local/sbin/openvpn-nat.sh" \
-  bash "$DEPLOY_SCRIPT" --ip 203.0.113.9 --port 443 --proto tcp "${extra_flags[@]}" >/dev/null
+  bash "$DEPLOY_SCRIPT"
+)"
+assert_str_contains "$out2" "Detected supported OS: Ubuntu 24.04.3 LTS" "detects Ubuntu 24.04 LTS"
+assert_file_exists "$HOME2/203.0.113.24.ovpn" "Ubuntu 24.04 exports <IP>.ovpn"
+
+printf '\n=== 5. Ubuntu 26.04 LTS (OpenVPN 2.7.0) + UFW active + custom IP/port/TCP ===\n'
+MOCK3="$WORK3/mock-bin"
+LOG3="$WORK3/calls.log"
+HOME3="$WORK3/root"
+mkdir -p "$HOME3" "$WORK3/etc/ufw" "$WORK3/etc/default"
+write_os_release "$WORK3/etc/os-release" "26.04" "Ubuntu 26.04 LTS"
+printf '# Existing UFW rules\n*filter\nCOMMIT\n' > "$WORK3/etc/ufw/before.rules"
+printf 'DEFAULT_FORWARD_POLICY="DROP"\n' > "$WORK3/etc/default/ufw"
+create_mock_bin "$MOCK3" "$LOG3" "2.7.0" "1" "198.51.100.99"
+
+out3=""
+for run in 1 2; do
+  extra_flags=()
+  [[ "$run" -eq 2 ]] && extra_flags=(--force --skip-update)
+  out3="$(
+    PATH="$MOCK3:$PATH" \
+    SKIP_ROOT_CHECK=1 \
+    SUDO_USER="" \
+    USER="root" \
+    TARGET_HOME_OVERRIDE="$HOME3" \
+    OS_RELEASE_FILE="$WORK3/etc/os-release" \
+    OPENVPN_SERVER_DIR="$WORK3/etc/openvpn/server" \
+    OPENVPN_LOG_DIR="$WORK3/var/log/openvpn" \
+    SYSCTL_CONF="$WORK3/etc/sysctl.d/99-openvpn.conf" \
+    UFW_BEFORE_RULES="$WORK3/etc/ufw/before.rules" \
+    UFW_DEFAULT_FILE="$WORK3/etc/default/ufw" \
+    NAT_SERVICE_FILE="$WORK3/etc/systemd/system/openvpn-nat.service" \
+    NAT_HELPER_SCRIPT="$WORK3/usr/local/sbin/openvpn-nat.sh" \
+    bash "$DEPLOY_SCRIPT" --ip 203.0.113.9 --port 443 --proto tcp "${extra_flags[@]}"
+  )"
 done
 
-assert_file_exists "$HOME2/203.0.113.9.ovpn" "uses --ip for <IP>.ovpn filename"
-assert_contains "$HOME2/203.0.113.9.ovpn" "proto tcp" ".ovpn uses custom tcp protocol"
-assert_contains "$HOME2/203.0.113.9.ovpn" "remote 203.0.113.9 443" ".ovpn uses custom IP and port 443"
-assert_contains "$HOME2/203.0.113.9.ovpn" "MOCK-TA-KEY-24" "falls back to --genkey --secret on OpenVPN 2.4"
-assert_contains "$WORK2/etc/openvpn/server/server.conf" "cipher AES-256-GCM" "uses cipher AES-256-GCM on OpenVPN 2.4"
-assert_not_contains "$WORK2/etc/openvpn/server/server.conf" "explicit-exit-notify" "omits explicit-exit-notify for TCP"
-assert_contains "$WORK2/etc/default/ufw" 'DEFAULT_FORWARD_POLICY="ACCEPT"' "updates UFW DEFAULT_FORWARD_POLICY to ACCEPT"
-assert_contains "$LOG2" "ufw allow 443/tcp" "allows custom port/proto in UFW"
-assert_contains "$LOG2" "ufw reload" "reloads UFW"
+assert_str_contains "$out3" "Detected supported OS: Ubuntu 26.04 LTS" "detects Ubuntu 26.04 LTS"
+assert_file_exists "$HOME3/203.0.113.9.ovpn" "uses --ip for <IP>.ovpn filename"
+assert_contains "$HOME3/203.0.113.9.ovpn" "proto tcp" ".ovpn uses custom tcp protocol"
+assert_contains "$HOME3/203.0.113.9.ovpn" "remote 203.0.113.9 443" ".ovpn uses custom IP and port 443"
+assert_contains "$HOME3/203.0.113.9.ovpn" "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305" "Ubuntu 26.04 .ovpn uses data-ciphers"
+assert_contains "$WORK3/etc/openvpn/server/server.conf" "topology subnet" "Ubuntu 26.04 server.conf sets topology subnet"
+assert_not_contains "$WORK3/etc/openvpn/server/server.conf" "explicit-exit-notify" "omits explicit-exit-notify for TCP"
+assert_contains "$WORK3/etc/default/ufw" 'DEFAULT_FORWARD_POLICY="ACCEPT"' "updates UFW DEFAULT_FORWARD_POLICY to ACCEPT"
+assert_contains "$LOG3" "ufw allow 443/tcp" "allows custom port/proto in UFW"
+assert_contains "$LOG3" "ufw reload" "reloads UFW"
 
-nat_blocks="$(grep -c '^# START OPENVPN-DEPLOYMENT RULES$' "$WORK2/etc/ufw/before.rules")"
+nat_blocks="$(grep -c '^# START OPENVPN-DEPLOYMENT RULES$' "$WORK3/etc/ufw/before.rules")"
 if [[ "$nat_blocks" -eq 1 ]]; then
   pass "UFW before.rules NAT block stays idempotent across re-runs"
 else

@@ -2,11 +2,11 @@
 
 [English](README.md) | **简体中文**
 
-[![Ubuntu 20.04+](https://img.shields.io/badge/Ubuntu-20.04%2B-E95420?logo=ubuntu&logoColor=white)](deploy.sh)
+[![Ubuntu 22.04 | 24.04 | 26.04](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)](deploy.sh)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange)](LICENSE)
 
 > [!NOTE]
-> 远端 Ubuntu 服务器一键部署 OpenVPN 服务端脚本：自动完成 `apt update` 与依赖安装、Easy-RSA 全自动证书签发（`EASYRSA_BATCH=1`）、IPv4 转发与重启生效的 NAT 防火墙配置、`openvpn-server@server` 开机自启，并导出以服务器公网 IP 命名的内联 `~/<服务器IP>.ovpn`。
+> 面向 **Ubuntu 22.04 / 24.04 / 26.04 LTS** 远端服务器的 OpenVPN 服务端一键部署脚本：自动完成 `apt update` 与依赖安装、Easy-RSA 全自动证书签发（`EASYRSA_BATCH=1` + `--batch`）、适配 OpenVPN 2.5/2.6/2.7 的配置、IPv4 转发与重启生效的 NAT 防火墙、`openvpn-server@server` 开机自启，并导出以服务器公网 IP 命名的内联 `~/<服务器IP>.ovpn`。
 
 ## 快速开始
 
@@ -63,7 +63,7 @@ scp <用户名>@<服务器IP>:<远端文件路径> ./<服务器IP>.ovpn
 
 - 更新软件源并安装 `openvpn`、`easy-rsa`、`openssl`、`curl`、`iptables`。
 - 以非交互批处理模式运行 Easy-RSA（自动跳过默认回车与 `yes` 确认），生成 CA、`server`、`client1`、`dh.pem` 与 `ta.key`。
-- 写入 `/etc/openvpn/server/server.conf`（AES-256-GCM、`10.8.0.0/24`、DNS `8.8.8.8` / `1.1.1.1`）。
+- 写入 `/etc/openvpn/server/server.conf`（`topology subnet`、适配 OpenVPN 2.5/2.6/2.7 的 AEAD `data-ciphers`、`10.8.0.0/24`、DNS `8.8.8.8` / `1.1.1.1`）。
 - 开启 `net.ipv4.ip_forward=1` 并配置持久化 NAT（启用 UFW 时写入 UFW 规则且不动 SSH；否则注册 `openvpn-nat.service`）。
 - 配置并启动 `openvpn-server@server` 开机自启，最后以 `600` 权限生成 `<服务器IP>.ovpn`。
 

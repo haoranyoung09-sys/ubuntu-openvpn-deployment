@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ubuntu OpenVPN Server One-Click Deployment Script
+# Ubuntu 22.04 / 24.04 / 26.04 LTS OpenVPN Server Deployment Script
 # Automates apt update/install, Easy-RSA batch PKI, server.conf,
 # IPv4 forwarding + persistent NAT/firewall, systemd boot auto-start,
 # and <SERVER_IP>.ovpn client profile export.
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # Overridable system paths (defaults match standard Ubuntu installations)
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 OPENVPN_SERVER_DIR="${OPENVPN_SERVER_DIR:-/etc/openvpn/server}"
 OPENVPN_LOG_DIR="${OPENVPN_LOG_DIR:-/var/log/openvpn}"
 SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.d/99-openvpn.conf}"
@@ -59,9 +60,9 @@ usage() {
   cat <<'EOF'
 Usage: sudo bash deploy.sh [OPTIONS]
 
-Deploy an OpenVPN server on Ubuntu with automated Easy-RSA PKI,
-IPv4 forwarding, persistent NAT/firewall, boot auto-start, and an
-inline <SERVER_IP>.ovpn client profile.
+Deploy an OpenVPN server on Ubuntu 22.04 / 24.04 / 26.04 LTS with
+automated Easy-RSA PKI, IPv4 forwarding, persistent NAT/firewall,
+boot auto-start, and an inline <SERVER_IP>.ovpn client profile.
 
 Options:
   --ip <ADDR>            Public IPv4 or hostname for client remote & .ovpn filename
@@ -334,11 +335,39 @@ detect_public_ip() {
   die "Could not auto-detect server IPv4; please pass --ip <SERVER_PUBLIC_IP>"
 }
 
+check_ubuntu_release() {
+  if [[ ! -r "$OS_RELEASE_FILE" ]]; then
+    warn "Cannot read ${OS_RELEASE_FILE}; continuing without OS version check"
+    return 0
+  fi
+
+  local os_id=""
+  local version_id=""
+  local pretty_name=""
+  os_id="$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2; exit }' "$OS_RELEASE_FILE")"
+  version_id="$(awk -F= '$1 == "VERSION_ID" { gsub(/"/, "", $2); print $2; exit }' "$OS_RELEASE_FILE")"
+  pretty_name="$(awk -F= '$1 == "PRETTY_NAME" { gsub(/"/, "", $2); print $2; exit }' "$OS_RELEASE_FILE")"
+
+  if [[ "$os_id" == "ubuntu" ]]; then
+    case "$version_id" in
+      22.04|24.04|26.04)
+        log "Detected supported OS: ${pretty_name:-Ubuntu $version_id}"
+        ;;
+      *)
+        warn "Detected ${pretty_name:-Ubuntu $version_id}; this script targets Ubuntu 22.04 / 24.04 / 26.04 LTS (continuing)"
+        ;;
+    esac
+  else
+    warn "Detected ${pretty_name:-${os_id:-unknown OS}}; this script targets Ubuntu 22.04 / 24.04 / 26.04 LTS (continuing)"
+  fi
+}
+
 install_packages() {
   command -v apt-get >/dev/null 2>&1 || \
-    die "apt-get not found; this script targets Ubuntu / Debian systems"
+    die "apt-get not found; this script targets Ubuntu 22.04 / 24.04 / 26.04 LTS"
 
   export DEBIAN_FRONTEND=noninteractive
+  export NEEDRESTART_MODE=a
   if [[ "$SKIP_UPDATE" -eq 0 ]]; then
     log "Updating apt package index..."
     apt-get update -y
@@ -352,10 +381,7 @@ install_packages() {
 
 generate_ta_key() {
   local key_path="$1"
-  if openvpn --genkey secret "$key_path" 2>/dev/null; then
-    return 0
-  fi
-  openvpn --genkey --secret "$key_path"
+  openvpn --genkey secret "$key_path"
 }
 
 setup_pki() {
@@ -380,22 +406,22 @@ setup_pki() {
     export EASYRSA_BATCH=1
 
     log "Initializing PKI and building CA..."
-    ./easyrsa init-pki
-    EASYRSA_REQ_CN="OpenVPN-CA" ./easyrsa build-ca nopass
+    ./easyrsa --batch init-pki
+    EASYRSA_REQ_CN="OpenVPN-CA" ./easyrsa --batch build-ca nopass
 
     log "Generating and signing server certificate..."
-    EASYRSA_REQ_CN="server" ./easyrsa gen-req server nopass
-    ./easyrsa sign-req server server
+    EASYRSA_REQ_CN="server" ./easyrsa --batch gen-req server nopass
+    ./easyrsa --batch sign-req server server
 
     log "Generating Diffie-Hellman parameters (this may take 15-60 seconds)..."
-    ./easyrsa gen-dh
+    ./easyrsa --batch gen-dh
 
     log "Generating TLS authentication key (ta.key)..."
     generate_ta_key "ta.key"
 
     log "Generating and signing client certificate: $CLIENT_NAME..."
-    EASYRSA_REQ_CN="$CLIENT_NAME" ./easyrsa gen-req "$CLIENT_NAME" nopass
-    ./easyrsa sign-req client "$CLIENT_NAME"
+    EASYRSA_REQ_CN="$CLIENT_NAME" ./easyrsa --batch gen-req "$CLIENT_NAME" nopass
+    ./easyrsa --batch sign-req client "$CLIENT_NAME"
   )
 
   chmod 700 "$CA_DIR"
@@ -409,21 +435,6 @@ detect_openvpn_group() {
   else
     printf 'nobody'
   fi
-}
-
-openvpn_supports_data_ciphers() {
-  local version_line=""
-  local major=0
-  local minor=0
-  version_line="$(openvpn --version 2>/dev/null | head -n 1 || true)"
-  if [[ "$version_line" =~ OpenVPN[[:space:]]+([0-9]+)\.([0-9]+) ]]; then
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    if (( major > 2 || (major == 2 && minor >= 5) )); then
-      return 0
-    fi
-  fi
-  return 1
 }
 
 install_file() {
@@ -453,17 +464,11 @@ configure_server() {
   install_file 644 "$CA_DIR/pki/dh.pem" "$OPENVPN_SERVER_DIR/dh.pem"
   install_file 600 "$CA_DIR/ta.key" "$OPENVPN_SERVER_DIR/ta.key"
 
-  local cipher_block=""
-  if openvpn_supports_data_ciphers; then
-    cipher_block=$'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\ndata-ciphers-fallback AES-256-GCM'
-  else
-    cipher_block="cipher AES-256-GCM"
-  fi
-
   cat > "$OPENVPN_SERVER_DIR/server.conf" <<EOF
 port ${PORT}
 proto ${PROTO}
 dev tun
+topology subnet
 ca ca.crt
 cert server.crt
 key server.key
@@ -475,7 +480,8 @@ push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS ${DNS_PRIMARY}"
 push "dhcp-option DNS ${DNS_SECONDARY}"
 keepalive 10 120
-${cipher_block}
+data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
+data-ciphers-fallback AES-256-GCM
 user nobody
 group ${ovpn_group}
 persist-key
@@ -625,7 +631,7 @@ nobind
 persist-key
 persist-tun
 remote-cert-tls server
-cipher AES-256-GCM
+data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
 key-direction 1
 verb 3
 <ca>
@@ -733,7 +739,7 @@ run_add_client() {
       (
         cd "$CA_DIR"
         export EASYRSA_BATCH=1
-        ./easyrsa revoke "$ADD_CLIENT" >/dev/null 2>&1 || true
+        ./easyrsa --batch revoke "$ADD_CLIENT" >/dev/null 2>&1 || true
       )
       rm -f \
         "$CA_DIR/pki/issued/${ADD_CLIENT}.crt" \
@@ -748,8 +754,8 @@ run_add_client() {
     cd "$CA_DIR"
     export EASYRSA_BATCH=1
     log "Generating and signing client certificate: $ADD_CLIENT..."
-    EASYRSA_REQ_CN="$ADD_CLIENT" ./easyrsa gen-req "$ADD_CLIENT" nopass
-    ./easyrsa sign-req client "$ADD_CLIENT"
+    EASYRSA_REQ_CN="$ADD_CLIENT" ./easyrsa --batch gen-req "$ADD_CLIENT" nopass
+    ./easyrsa --batch sign-req client "$ADD_CLIENT"
   )
 
   safe_chown_recursive "${TARGET_USER}:${TARGET_GROUP}" "$CA_DIR"
@@ -776,6 +782,7 @@ main() {
   validate_proto "$PROTO"
   validate_client_name "$CLIENT_NAME"
 
+  check_ubuntu_release
   install_packages
   detect_outbound_iface
   detect_public_ip
