@@ -6,11 +6,17 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange)](LICENSE)
 
 > [!NOTE]
-> 面向 **Ubuntu 22.04 / 24.04 / 26.04 LTS** 远端服务器的 OpenVPN 服务端一键部署脚本：自动完成 `apt update` 与依赖安装、Easy-RSA 全自动证书签发（`EASYRSA_BATCH=1` + `--batch`）、适配 OpenVPN 2.5/2.6/2.7 的配置、IPv4 转发与重启生效的 NAT 防火墙、`openvpn-server@server` 开机自启，并导出以服务器公网 IP 命名的内联 `~/<服务器IP>.ovpn`。
+> 面向 **Ubuntu 22.04 / 24.04 / 26.04 LTS** 的 OpenVPN 服务端一键部署脚本：自动安装依赖、非交互签发 Easy-RSA 证书、开启 IPv4 转发与持久化 NAT、配置 `openvpn-server@server` 开机自启，并导出 `~/<服务器IP>.ovpn`。
 
-## 快速开始
+## 详细使用步骤
 
-SSH 连上远端 Ubuntu 服务器后，克隆仓库并执行：
+### 1. SSH 连接服务器
+
+```bash
+ssh <用户名>@<服务器IP>
+```
+
+### 2. 克隆仓库并运行
 
 ```bash
 git clone https://github.com/haoranyoung09-sys/ubuntu-openvpn-deployment.git
@@ -18,12 +24,20 @@ cd ubuntu-openvpn-deployment
 sudo bash deploy.sh
 ```
 
+自定义端口与协议示例（TCP 443）：
+
+```bash
+sudo bash deploy.sh --port 443 --proto tcp --ip <服务器IP>
+```
+
+### 3. 放行云平台安全组 / 防火墙
+
 > [!IMPORTANT]
-> 如果云服务器控制台开启了安全组或防火墙（如 AWS、DigitalOcean、阿里云、腾讯云等），请同步放行 **UDP 1194**（或自定义 `--port`）入站流量。
+> 请在云厂商控制台（AWS、DigitalOcean、阿里云、腾讯云等）放行 **UDP 1194**（或自定义 `--port` / `--proto`）入站。服务器本地的 UFW / iptables 规则脚本已自动配置。
 
-## 导出 `.ovpn` 到本地
+### 4. 下载 `.ovpn` 到本地
 
-配置文件默认按服务器公网 IP 命名（例如 `162.243.2.132.ovpn`），多台不同地区服务器拉回本地不会重名。脚本结束时会直接打印带真实路径的命令，也可按系统参考：
+**在本地电脑终端**运行脚本结尾打印的命令（已自动填入用户名与路径）：
 
 **Windows（PowerShell）**
 ```powershell
@@ -46,30 +60,50 @@ scp <用户名>@<服务器IP>:<远端文件路径> ./<服务器IP>.ovpn
 ```
 
 > [!TIP]
-> 若使用非默认 SSH 端口或私钥登录，在 `scp` 后加上 `-P <SSH端口>` 和/或 `-i <私钥路径>` 即可。
+> 若使用非默认 SSH 端口或私钥登录，在 `scp` 后加上 `-P <SSH端口>` 和/或 `-i <私钥路径>`。
 
-## 常用参数
+### 5. 导入并连接
+
+- **Windows / macOS / iOS / Android**：安装 [OpenVPN Connect](https://openvpn.net/client/)，导入 `<服务器IP>.ovpn` 即可连接。
+- **Linux**：
+  ```bash
+  sudo openvpn --config ./<服务器IP>.ovpn
+  ```
+
+### 6. 追加其他客户端（可选）
+
+```bash
+sudo bash deploy.sh --add-client laptop
+```
+
+不会改动现有服务端配置，直接导出 `~/<服务器IP>-laptop.ovpn`。
+
+### 7. 常用服务管理命令
+
+```bash
+sudo systemctl status openvpn-server@server    # 查看状态
+sudo systemctl restart openvpn-server@server   # 重启服务
+sudo journalctl -u openvpn-server@server -n 50 # 查看日志
+```
+
+## 参数说明
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--ip <地址>` | 自动探测公网 IPv4 | 手动指定服务器地址与 `.ovpn` 文件名 |
-| `--port <端口>` | `1194` | OpenVPN 监听端口（`1-65535`） |
+| `--ip <地址>` | 自动探测公网 IPv4 | 指定服务器地址与 `.ovpn` 文件名 |
+| `--port <端口>` | `1194` | 监听端口（`1-65535`） |
 | `--proto <udp\|tcp>` | `udp` | 传输协议 |
 | `--client <名称>` | `client1` | 初始客户端证书名 |
-| `--add-client <名称>` | — | 为已有服务端追加客户端并导出 `~/<服务器IP>-<名称>.ovpn` |
-| `--force` | 关闭 | 强制覆盖重建已有 `~/openvpn-ca` 或重签同名客户端 |
-
-## 脚本自动完成的内容
-
-- 更新软件源并安装 `openvpn`、`easy-rsa`、`openssl`、`curl`、`iptables`。
-- 以非交互批处理模式运行 Easy-RSA（自动跳过默认回车与 `yes` 确认），生成 CA、`server`、`client1`、`dh.pem` 与 `ta.key`。
-- 写入 `/etc/openvpn/server/server.conf`（`topology subnet`、适配 OpenVPN 2.5/2.6/2.7 的 AEAD `data-ciphers`、`10.8.0.0/24`、DNS `8.8.8.8` / `1.1.1.1`）。
-- 开启 `net.ipv4.ip_forward=1` 并配置持久化 NAT（启用 UFW 时写入 UFW 规则且不动 SSH；否则注册 `openvpn-nat.service`）。
-- 配置并启动 `openvpn-server@server` 开机自启，最后以 `600` 权限生成 `<服务器IP>.ovpn`。
+| `--add-client <名称>` | — | 追加客户端（`<服务器IP>-<名称>.ovpn`） |
+| `--iface <网卡>` | 自动探测 | NAT 出口网卡 |
+| `--ca-dir <路径>` | `~/openvpn-ca` | Easy-RSA CA 目录 |
+| `--output <路径>` | `~/<IP>.ovpn` | 自定义 `.ovpn` 输出路径 |
+| `--skip-update` | 关闭 | 跳过 `apt-get update` |
+| `--force` | 关闭 | 覆盖重建已有 CA 或重签同名客户端 |
 
 > [!WARNING]
-> `.ovpn` 文件与 `~/openvpn-ca/` 目录包含客户端私钥和 TLS 密钥，请妥善保管、切勿提交到公开仓库。
+> `.ovpn` 文件与 `~/openvpn-ca/` 包含 TLS 密钥和私钥，请妥善保管，勿上传到公开仓库。
 
 ## 开源协议
 
-本项目基于 [MIT + No Claude License (MITNC-1.0)](LICENSE) 协议开源。
+[MITNC-1.0](LICENSE)
